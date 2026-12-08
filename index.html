@@ -474,7 +474,16 @@ function updateSummary() {
 
 /* ---------------- camera / video source ---------------- */
 const vid = $('#vid'), cv = $('#cv'), cx = cv.getContext('2d');
-let landmarker = null, stream = null, lastVideoT = -1, lm = null, conf = 0, fpsT = [], clip = null;
+let landmarker = null, stream = null, lastVideoT = -1, lm = null, conf = 0, fpsT = [], clip = null, track = null;
+// band data for one video frame, shaped like the model's answer (33 points; unused ones copy their nearest joint)
+const NEAR = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0, 10: 0, 17: 15, 19: 15, 21: 15, 18: 16, 20: 16, 22: 16, 29: 27, 31: 27, 30: 28, 32: 28 };
+function trackFrame(time) {
+  const fr = track.f[Math.max(0, Math.min(track.f.length - 1, Math.floor(time * track.fps)))], pos = {};
+  track.idx.forEach((k, n) => { pos[k] = fr[n]; });
+  const l = [], w = [];
+  for (let i = 0; i < 33; i++) { const q = pos[i] || pos[NEAR[i]] || pos[0]; l.push({ x: q[0], y: q[1], z: 0, visibility: 1 }); w.push({ x: q[2], y: q[3], z: q[4] }); }
+  return { l, w };
+}
 // analysis clock: wall time for the live camera, media time for video files (so slow devices analyse files correctly)
 let T = 0, mediaT = 0, lastCT = null, wlm = null;
 function clock() { if (S.src === 'file') { const ct = vid.currentTime; if (lastCT != null) mediaT += Math.max(0, ct - lastCT); lastCT = ct; return mediaT; } return now(); }
@@ -550,7 +559,7 @@ async function startCamera() {
     const ready = loadModel(); ready.catch(() => {}); // usually finished already; the camera does not wait for it
     if (stream) stream.getTracks().forEach(t => t.stop());
     stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: S.facing, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
-    vid.srcObject = stream; vid.loop = false; resetDisplay(); await vid.play();
+    vid.srcObject = stream; vid.loop = false; track = null; resetDisplay(); await vid.play();
     S.src = 'camera'; S.mirror = S.facing === 'user'; begin();
     $('#b-flip').hidden = false;
   } catch (e) {
@@ -566,16 +575,20 @@ async function startCamera() {
       : '시작하지 못했어요: ' + m + ' · 인터넷 연결(모델 다운로드)과 카메라 권한을 확인해 주세요.';
   }
 }
-async function startFile(file, label) {
+async function startFile(file, label, bandTrack) {
   audio();
   try {
     const ready = loadModel(); ready.catch(() => {});
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+    track = null;
     vid.srcObject = null; vid.src = typeof file === 'string' ? file : URL.createObjectURL(file); vid.loop = true; vid.muted = true; lastCT = null; resetDisplay();
     // warm the model up on the first frame so the opening seconds (the hands-up start) are not missed
     if (vid.readyState < 2) await new Promise(r => vid.addEventListener('loadeddata', r, { once: true }));
-    $('#err').textContent = '인식 준비 중…'; await ready;
-    for (let i = 0; i < 4; i++) { try { landmarker.detectForVideo(vid, performance.now()); } catch (e) {} await new Promise(r => setTimeout(r, 40)); }
+    track = bandTrack ? await bandTrack.catch(() => null) : null;
+    if (!track) {
+      $('#err').textContent = '인식 준비 중…'; await ready;
+      for (let i = 0; i < 4; i++) { try { landmarker.detectForVideo(vid, performance.now()); } catch (e) {} await new Promise(r => setTimeout(r, 40)); }
+    }
     $('#err').textContent = ''; vid.currentTime = 0;
     await vid.play(); S.src = 'file'; S.mirror = false; begin(); $('#b-flip').hidden = true;
     toast(label || '영상을 분석하고 있어요');
@@ -593,10 +606,11 @@ function loop() {
   if (!vid.videoWidth) return;
   if (cv.width !== vid.videoWidth || cv.height !== vid.videoHeight) { cv.width = vid.videoWidth; cv.height = vid.videoHeight; AR = cv.width / cv.height; $('#stage').style.aspectRatio = `${cv.width} / ${cv.height}`; }
   const tw = now();
-  if (vid.currentTime !== lastVideoT && landmarker) {
+  if (vid.currentTime !== lastVideoT && (landmarker || track)) {
     lastVideoT = vid.currentTime;
     const t = T = clock();
-    try { const r = landmarker.detectForVideo(vid, performance.now()); lm = r.landmarks && r.landmarks[0] ? r.landmarks[0].slice() : null; wlm = r.worldLandmarks && r.worldLandmarks[0] ? r.worldLandmarks[0].slice() : null; } catch (e) { lm = null; wlm = null; }
+    if (track && S.src === 'file') { const b = trackFrame(vid.currentTime); lm = b.l; wlm = b.w; }
+    else try { const r = landmarker.detectForVideo(vid, performance.now()); lm = r.landmarks && r.landmarks[0] ? r.landmarks[0].slice() : null; wlm = r.worldLandmarks && r.worldLandmarks[0] ? r.worldLandmarks[0].slice() : null; } catch (e) { lm = null; wlm = null; }
     if (lm) { stabilize(lm, wlm, t); smoothDisplay(lm, t); } else if (t - dispT > .4 || t < dispT) disp = null;
     fpsT.push(tw); while (fpsT.length && fpsT[0] < tw - 1) fpsT.shift();
     if (S.phase === 'active') {
@@ -618,14 +632,14 @@ function loop() {
     $('#rest-t').textContent = (S.restLeft < 0 ? '+' : '') + mmss(Math.abs(S.restLeft));
     if (S.restAlert && S.restLeft <= 0) { buzz([500]); say('휴식 끝. 다음 세트', true); endRest(); }
   }
-  if (!landmarker && S.phase === 'ready') {
+  if (!landmarker && !track && S.phase === 'ready') {
     if (modelP) setBanner('', '∿', `인식 준비 중 ${Math.round(modelPct * 100)}%`, '카메라는 켜졌어요. 처음 한 번만 모델을 내려받아요');
     else { setBanner('hold', '!', '인식 모델을 받지 못했어요', '인터넷 연결을 확인해 주세요. 5초마다 다시 시도해요'); if (tw - modelRetryT > 5) { modelRetryT = tw; loadModel().catch(() => {}); } }
   }
   else if (landmarker && bannerKey.startsWith('인식 준비 중')) setBanner('', '∿', '몸 전체가 보이게 서 주세요', '두 손을 머리 위로 1초 들면 세트가 시작돼요');
   draw(tw);
   const view = S.ex === 'curl' && A.vf != null ? (A.vf > .72 ? '정면' : A.vf > .35 ? '비스듬히' : '옆') : null;
-  $('#meter').innerHTML = `<span>인식 <b>${fpsT.length}</b> fps</span><span>신뢰도 <b>${Math.round(conf * 100)}%</b></span>` + (view ? `<span>시점 <b>${view}</b></span>` : '');
+  $('#meter').innerHTML = (track && S.src === 'file' ? '<span><b>밴드 4개 착용 가정</b> · 예시 데이터</span>' : '') + `<span>인식 <b>${fpsT.length}</b> fps</span><span>신뢰도 <b>${Math.round(conf * 100)}%</b></span>` + (view ? `<span>시점 <b>${view}</b></span>` : '');
 }
 
 /* MediaPipe sometimes swaps the left/right labels for a few frames (an arm passing the body, a 45° view).
@@ -772,7 +786,12 @@ $('#vfile').addEventListener('change', e => { const f = e.target.files[0]; if (f
 const MP4 = !!vid.canPlayType('video/mp4; codecs="avc1.42E01E"');
 const demoSrc = ex => `demo-${ex}.${MP4 ? 'mp4' : 'webm'}?v=5`;
 let demoOn = false;
-function playDemo() { demoOn = true; startFile(demoSrc(S.ex), `${EX[S.ex].name} 3D 예시 영상을 분석하고 있어요`); }
+/* In the 3D demos the avatar is taken to wear all four bands: instead of guessing the joints from the picture live,
+   the page reads band data made beforehand from the same clip (the most accurate pose model run on every frame,
+   left/right mix-ups fixed, leaps removed, smoothed without delay). Live camera and uploaded videos still use the camera model. */
+const bandData = {};
+function loadBandData(ex) { return bandData[ex] || (bandData[ex] = fetch(`demo-${ex}.json?v=6`).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }).catch(e => { delete bandData[ex]; throw e; })); }
+function playDemo() { demoOn = true; startFile(demoSrc(S.ex), `${EX[S.ex].name} 3D 예시 · 밴드 4개 착용 가정`, loadBandData(S.ex)); }
 $('#go-demo').addEventListener('click', playDemo);
 fetch(demoSrc('curl'), { method: 'HEAD' }).then(r => { if (r.ok) $('#demo-row').hidden = false; }).catch(() => {});
 $('#b-start').addEventListener('click', () => { if (S.phase === 'done') { S.setIdx = 0; S.setLog = []; S.feed = []; S.signals = 0; S.startedAt = null; renderFeed(); updateSummary(); } startSet(); });
