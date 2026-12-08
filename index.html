@@ -46,12 +46,16 @@ header { display: flex; flex-wrap: wrap; justify-content: space-between; align-i
 .banner.ok { background: rgba(28,74,56,.94) } .banner.ok i { background: var(--green); color: #0b1a15 }
 .banner.hold { background: rgba(40,52,47,.94) } .banner.hold i { background: #4a5c55 }
 .banner small { display: block; font-weight: 500; font-size: .72em; color: #cfe0d6 }
-.rest { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(6,16,12,.62); pointer-events: auto }
+.rest { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(6,16,12,.82); pointer-events: auto }
+.stage:has(#rest:not([hidden])) .hud { opacity: 0 } /* on a phone the counter and banner showed through the rest timer */
+.inapp { background: rgba(232,166,74,.14); border: 1px solid rgba(232,166,74,.45); border-radius: 14px; padding: 10px 12px; font-size: 13.5px; margin-top: 12px; text-align: left }
+.inapp a { color: var(--amber); font-weight: 700 }
 .rest .box { text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px }
 .rest .t { font-family: var(--num); font-size: clamp(80px, 18vw, 170px); font-weight: 700; line-height: .9 }
 .rest .s { color: var(--muted); font-size: 16px }
-.startcard { position: absolute; inset: 0; display: grid; place-items: center; padding: 18px; background: radial-gradient(ellipse at 50% 40%, #163a2e 0%, #0b1a15 70%); pointer-events: auto; overflow-y: auto }
-.startcard .box { max-width: 520px; display: flex; flex-direction: column; gap: 14px; text-align: center }
+.startcard { position: absolute; inset: 0; display: flex; padding: 18px; background: radial-gradient(ellipse at 50% 40%, #163a2e 0%, #0b1a15 70%); pointer-events: auto; overflow-y: auto }
+.startcard .box { max-width: 520px; display: flex; flex-direction: column; gap: 14px; text-align: center; margin: auto } /* margin:auto centres but still scrolls from the top on short screens */
+@media (max-width: 380px) { .startcard { padding: 14px 12px } .startcard .box { gap: 10px } .startcard h1 { font-size: 20px } .startcard p { font-size: 13.5px } .bands4 span::before { height: 24px } }
 .startcard h1 { margin: 0; font-size: clamp(22px, 3.4vw, 32px); line-height: 1.3; text-wrap: balance }
 .startcard p { margin: 0; color: var(--muted) }
 .bands4 { display: flex; justify-content: center; gap: 10px; flex-wrap: wrap }
@@ -66,6 +70,7 @@ label.file { position: relative; overflow: hidden }
 label.file input { position: absolute; inset: 0; opacity: 0; cursor: pointer }
 label.file:focus-within { outline: 2px solid var(--amber); outline-offset: 2px }
 .err { color: var(--amber); font-size: 14px; min-height: 1.4em }
+.prep { color: var(--muted); font-size: 12.5px; min-height: 1.2em; margin-top: 10px }
 .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center }
 aside { display: flex; flex-direction: column; gap: 12px; min-width: 0 }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 14px; display: flex; flex-direction: column; gap: 10px }
@@ -127,6 +132,8 @@ video.clip { width: 100%; border-radius: 12px; background: #000 }
               <label class="btn ghost file" for="vfile">영상 파일로 분석<input type="file" id="vfile" accept="video/*"></label>
             </div>
             <div class="row" id="demo-row" hidden><button class="btn ghost small" id="go-demo">3D 예시 영상으로 체험 · 덤벨 컬</button></div>
+            <div class="inapp" id="inapp" hidden></div>
+            <div class="prep" id="prep" role="status"></div>
             <div class="err" id="err" role="status"></div>
           </div>
         </div>
@@ -471,22 +478,76 @@ let landmarker = null, stream = null, lastVideoT = -1, lm = null, conf = 0, fpsT
 // analysis clock: wall time for the live camera, media time for video files (so slow devices analyse files correctly)
 let T = 0, mediaT = 0, lastCT = null, wlm = null;
 function clock() { if (S.src === 'file') { const ct = vid.currentTime; if (lastCT != null) mediaT += Math.max(0, ct - lastCT); lastCT = ct; return mediaT; } return now(); }
-async function loadModel() {
-  if (landmarker) return landmarker;
-  $('#err').textContent = `자세 인식 모델을 불러오는 중… (처음 한 번, 약 ${MODEL_KIND === 'full' ? 9 : 6}MB)`;
-  const vision = await import(`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VERSION}/vision_bundle.mjs`);
-  const files = await vision.FilesetResolver.forVisionTasks(WASM);
-  const opts = d => ({ baseOptions: { modelAssetPath: MODEL, delegate: d }, runningMode: 'VIDEO', numPoses: 1, minPoseDetectionConfidence: .5, minPosePresenceConfidence: .5, minTrackingConfidence: .5 });
-  try { landmarker = await vision.PoseLandmarker.createFromOptions(files, opts(new URLSearchParams(location.search).get('delegate') === 'cpu' ? 'CPU' : 'GPU')); }
-  catch (e) { landmarker = await vision.PoseLandmarker.createFromOptions(files, opts('CPU')); }
-  $('#err').textContent = '';
-  return landmarker;
+/* The recognition model (~6 MB) and its engine (~2 MB) used to be fetched only after "카메라 켜기", and the camera was
+   asked for only after that: on a phone the screen stayed empty for ~10 s. Now the download starts when the page opens,
+   the camera starts at once and shows while the model finishes, the model is kept in the phone's cache storage for the
+   next visit, and one dummy frame is run up front so the first real frame is not stuck compiling. */
+let modelP = null, modelPct = 0, modelRetryT = 0;
+const MODEL_CACHE = 'syncfit-model-v1';
+async function fetchModelBytes() {
+  try { const c = await caches.open(MODEL_CACHE), hit = await c.match(MODEL); if (hit) { modelPct = 1; return new Uint8Array(await hit.arrayBuffer()); } } catch (e) {}
+  const res = await fetch(MODEL); if (!res.ok) throw new Error('model ' + res.status);
+  const total = +res.headers.get('content-length') || 0, parts = []; let got = 0;
+  if (res.body && res.body.getReader) { const rd = res.body.getReader(); for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); got += value.length; if (total) modelPct = Math.min(.99, got / total); } }
+  else parts.push(new Uint8Array(await res.arrayBuffer()));
+  const buf = new Uint8Array(parts.reduce((n, q) => n + q.length, 0)); let o = 0; parts.forEach(q => { buf.set(q, o); o += q.length; });
+  modelPct = 1;
+  try { const c = await caches.open(MODEL_CACHE); await c.put(MODEL, new Response(buf.slice(), { headers: { 'content-type': 'application/octet-stream' } })); } catch (e) {}
+  return buf;
 }
+function loadModel() {
+  if (landmarker) return Promise.resolve(landmarker);
+  if (!modelP) modelP = (async () => {
+    const engine = (async () => {
+      const vision = await import(`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VERSION}/vision_bundle.mjs`);
+      const files = await vision.FilesetResolver.forVisionTasks(WASM);
+      try { await fetch(files.wasmBinaryPath); } catch (e) {} // warm the browser cache in parallel with the model
+      return { vision, files };
+    })();
+    const [{ vision, files }, bytes] = await Promise.all([engine, fetchModelBytes()]);
+    const opts = d => ({ baseOptions: { modelAssetBuffer: bytes.slice(), delegate: d }, runningMode: 'VIDEO', numPoses: 1, minPoseDetectionConfidence: .5, minPosePresenceConfidence: .5, minTrackingConfidence: .5 });
+    let lmk;
+    try { lmk = await vision.PoseLandmarker.createFromOptions(files, opts(new URLSearchParams(location.search).get('delegate') === 'cpu' ? 'CPU' : 'GPU')); }
+    catch (e) { lmk = await vision.PoseLandmarker.createFromOptions(files, opts('CPU')); }
+    try { const w = document.createElement('canvas'); w.width = w.height = 256; w.getContext('2d').fillRect(0, 0, 256, 256); lmk.detectForVideo(w, performance.now()); } catch (e) {}
+    landmarker = lmk; return lmk;
+  })().catch(e => { modelP = null; throw e; });
+  return modelP;
+}
+// start the download as soon as the page has shown, and keep the start card honest about it
+function showPrep() {
+  const el = $('#prep'); if (!el) return;
+  if (landmarker) { el.textContent = '인식 준비 완료'; return; }
+  if (!modelP) return; // failed: preload() has said so
+  el.textContent = `인식 모델 준비 중 ${Math.round(modelPct * 100)}% · 처음 한 번만 약 8MB를 내려받아요`;
+  setTimeout(showPrep, 300);
+}
+function preload() { loadModel().then(showPrep, () => { const el = $('#prep'); if (el) el.textContent = '인식 모델을 아직 받지 못했어요. 카메라를 켜면 다시 시도해요.'; }); showPrep(); }
+if (document.readyState === 'complete') setTimeout(preload, 300); else addEventListener('load', () => setTimeout(preload, 300));
+
+// QR codes scanned with KakaoTalk or Naver open in the app's own browser, which often blocks the camera
+(() => {
+  const ua = navigator.userAgent, box = $('#inapp');
+  if (!box || !/KAKAOTALK|NAVER\(inapp|Instagram|FBAN|FBAV|Line\/|DaumApps|everytimeApp/i.test(ua)) return;
+  box.hidden = false;
+  box.append('앱 안의 브라우저에서 열렸어요. 여기서는 카메라가 막힐 수 있어요. 메뉴(⋮ 또는 ···)에서 ‘다른 브라우저로 열기’를 눌러 주세요. ');
+  if (/KAKAOTALK/i.test(ua)) { const a = document.createElement('a'); a.href = 'kakaotalk://web/openExternal?url=' + encodeURIComponent(location.href); a.textContent = '기본 브라우저로 열기'; box.appendChild(a); }
+})();
+
+// keep the screen on while working out: a phone that dims mid-set stops the camera
+let wakeLock = null;
+async function keepAwake() { try { if ('wakeLock' in navigator && !wakeLock && document.visibilityState === 'visible') { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); } } catch (e) {} }
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || !S.src) return;
+  keepAwake();
+  // phones stop the camera while the page is in the background: bring it back
+  if (S.src === 'camera' && (!stream || stream.getVideoTracks().every(t => t.readyState === 'ended'))) startCamera();
+});
 async function startCamera() {
   audio();
   try {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('nocam');
-    await loadModel();
+    const ready = loadModel(); ready.catch(() => {}); // usually finished already; the camera does not wait for it
     if (stream) stream.getTracks().forEach(t => t.stop());
     stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: S.facing, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
     vid.srcObject = stream; vid.loop = false; resetDisplay(); await vid.play();
@@ -508,12 +569,12 @@ async function startCamera() {
 async function startFile(file, label) {
   audio();
   try {
-    await loadModel();
+    const ready = loadModel(); ready.catch(() => {});
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
     vid.srcObject = null; vid.src = typeof file === 'string' ? file : URL.createObjectURL(file); vid.loop = true; vid.muted = true; lastCT = null; resetDisplay();
     // warm the model up on the first frame so the opening seconds (the hands-up start) are not missed
     if (vid.readyState < 2) await new Promise(r => vid.addEventListener('loadeddata', r, { once: true }));
-    $('#err').textContent = '인식 준비 중…';
+    $('#err').textContent = '인식 준비 중…'; await ready;
     for (let i = 0; i < 4; i++) { try { landmarker.detectForVideo(vid, performance.now()); } catch (e) {} await new Promise(r => setTimeout(r, 40)); }
     $('#err').textContent = ''; vid.currentTime = 0;
     await vid.play(); S.src = 'file'; S.mirror = false; begin(); $('#b-flip').hidden = true;
@@ -521,6 +582,7 @@ async function startFile(file, label) {
   } catch (e) { $('#err').textContent = '영상을 열지 못했어요: ' + (e.message || e); }
 }
 function begin() {
+  keepAwake();
   $('#startcard').hidden = true; $('#hud').hidden = false; S.phase = S.phase === 'idle' ? 'ready' : S.phase;
   setBanner('', '∿', '몸 전체가 보이게 서 주세요', '두 손을 머리 위로 1초 들면 세트가 시작돼요'); updateButtons(); updateHud();
   if (!looping) { looping = true; requestAnimationFrame(loop); }
@@ -556,6 +618,11 @@ function loop() {
     $('#rest-t').textContent = (S.restLeft < 0 ? '+' : '') + mmss(Math.abs(S.restLeft));
     if (S.restAlert && S.restLeft <= 0) { buzz([500]); say('휴식 끝. 다음 세트', true); endRest(); }
   }
+  if (!landmarker && S.phase === 'ready') {
+    if (modelP) setBanner('', '∿', `인식 준비 중 ${Math.round(modelPct * 100)}%`, '카메라는 켜졌어요. 처음 한 번만 모델을 내려받아요');
+    else { setBanner('hold', '!', '인식 모델을 받지 못했어요', '인터넷 연결을 확인해 주세요. 5초마다 다시 시도해요'); if (tw - modelRetryT > 5) { modelRetryT = tw; loadModel().catch(() => {}); } }
+  }
+  else if (landmarker && bannerKey.startsWith('인식 준비 중')) setBanner('', '∿', '몸 전체가 보이게 서 주세요', '두 손을 머리 위로 1초 들면 세트가 시작돼요');
   draw(tw);
   const view = S.ex === 'curl' && A.vf != null ? (A.vf > .72 ? '정면' : A.vf > .35 ? '비스듬히' : '옆') : null;
   $('#meter').innerHTML = `<span>인식 <b>${fpsT.length}</b> fps</span><span>신뢰도 <b>${Math.round(conf * 100)}%</b></span>` + (view ? `<span>시점 <b>${view}</b></span>` : '');
